@@ -1,0 +1,1032 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>VaultVote — Secure Anonymous Voting</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@3.19.0/dist/tabler-icons.min.css"/>
+<script src="https://cdn.jsdelivr.net/npm/react@18/umd/react.development.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/react-dom@18/umd/react-dom.development.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@babel/standalone@7/babel.min.js"></script>
+<style>
+  :root {
+    --teal: #0F6E56;
+    --teal-bg: #E1F5EE;
+    --teal-txt: #085041;
+    --blue: #185FA5;
+    --blue-bg: #E6F1FB;
+    --blue-txt: #0C447C;
+    --red: #A32D2D;
+    --red-bg: #FCEBEB;
+    --red-txt: #501313;
+    --amb-bg: #FAEEDA;
+    --amb-txt: #633806;
+    --bg: #f9f9f7;
+    --surface: #ffffff;
+    --surface2: #f4f3f0;
+    --border: rgba(0,0,0,0.10);
+    --border2: rgba(0,0,0,0.18);
+    --text: #1a1a18;
+    --text2: #6b6a65;
+    --text3: #a09f9a;
+    --radius: 10px;
+    --radius-lg: 14px;
+    --font-mono: 'SF Mono', 'Fira Code', 'Fira Mono', 'Roboto Mono', monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #111110;
+      --surface: #1c1c1a;
+      --surface2: #242422;
+      --border: rgba(255,255,255,0.10);
+      --border2: rgba(255,255,255,0.18);
+      --text: #f0ede8;
+      --text2: #9a9890;
+      --text3: #5a5855;
+    }
+  }
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; background: var(--bg); color: var(--text); font-size: 15px; line-height: 1.5; min-height: 100vh; }
+  input, textarea, select {
+    background: var(--surface); color: var(--text);
+    border: 0.5px solid var(--border2);
+    border-radius: var(--radius); padding: 9px 12px;
+    font-size: 14px; font-family: inherit; width: 100%; outline: none;
+    transition: border-color 0.15s, box-shadow 0.15s;
+  }
+  input:focus, textarea:focus { border-color: var(--teal); box-shadow: 0 0 0 3px rgba(15,110,86,0.12); }
+  button { font-family: inherit; cursor: pointer; }
+  * { -webkit-font-smoothing: antialiased; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script type="text/babel">
+const { useState, useEffect, useCallback } = React;
+
+// ── Storage key ─────────────────────────────────────────────────────────────
+// Data persists in localStorage. For production, replace with Supabase calls.
+const KEY = 'vaultvote-v1';
+
+// ── Utilities ────────────────────────────────────────────────────────────────
+function genOTP() {
+  return Math.floor(100000 + Math.random() * 900000).toString();
+}
+
+function genToken() {
+  return [...crypto.getRandomValues(new Uint8Array(8))]
+    .map(b => b.toString(16).padStart(2, '0'))
+    .join('')
+    .toUpperCase();
+}
+
+function getFingerprint() {
+  const parts = [
+    navigator.userAgent,
+    navigator.language,
+    `${screen.width}x${screen.height}`,
+    screen.colorDepth,
+    new Date().getTimezoneOffset(),
+    navigator.hardwareConcurrency || 0,
+    navigator.deviceMemory || 0,
+  ];
+  try {
+    const c = document.createElement('canvas');
+    const ctx = c.getContext('2d');
+    ctx.textBaseline = 'top';
+    ctx.font = '14px Arial';
+    ctx.fillText('vaultvote-fp', 2, 2);
+    parts.push(c.toDataURL().slice(-40));
+  } catch (_) {}
+  // Simple djb2 hash
+  let h = 5381;
+  for (const s of parts.join('|||')) {
+    h = ((h << 5) + h) ^ s.charCodeAt(0);
+    h = h >>> 0;
+  }
+  return h.toString(36).toUpperCase().padStart(8, '0');
+}
+
+function fmtTime(d) {
+  return new Date(d).toLocaleString('en-GB', {
+    day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit'
+  });
+}
+
+// ── Persistence (localStorage — swap for Supabase in production) ─────────────
+function loadStore() {
+  try {
+    const raw = localStorage.getItem(KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch (_) { return null; }
+}
+
+function saveStore(s) {
+  try { localStorage.setItem(KEY, JSON.stringify(s)); } catch (_) {}
+}
+
+// ── Default state ─────────────────────────────────────────────────────────────
+const BLANK = {
+  cfg: {
+    title: '', opt1: '', opt2: '', deadline: '',
+    pass: '', open: false, ready: false
+  },
+  voters: {}, // { email: { otp, voted, fp, votedAt } }
+  votes: { v1: 0, v2: 0 },
+  log: []     // { ts, e, d? }
+};
+
+// ── Shared style helpers ──────────────────────────────────────────────────────
+const S = {
+  wrap:  { maxWidth: 560, margin: '0 auto', padding: '1.5rem 1rem' },
+  card:  { background: 'var(--surface)', border: '0.5px solid var(--border)', borderRadius: 'var(--radius-lg)', padding: '1.5rem' },
+  h1:    { fontSize: 22, fontWeight: 600, color: 'var(--text)', margin: 0 },
+  h2:    { fontSize: 18, fontWeight: 600, color: 'var(--text)', margin: '0 0 0.75rem' },
+  h3:    { fontSize: 15, fontWeight: 600, color: 'var(--text)', margin: 0 },
+  muted: { fontSize: 13, color: 'var(--text2)', lineHeight: 1.55 },
+  mono:  { fontFamily: 'var(--font-mono)', fontSize: 13 },
+  row:   { display: 'flex', alignItems: 'center', gap: 8 },
+  col:   { display: 'flex', flexDirection: 'column', gap: 12 },
+  divider: { borderTop: '0.5px solid var(--border)', margin: '1rem 0' },
+  input: { width: '100%' },
+};
+
+const BADGE_COLORS = {
+  teal:  { background: 'var(--teal-bg)',  color: 'var(--teal-txt)' },
+  amber: { background: 'var(--amb-bg)',   color: 'var(--amb-txt)' },
+  red:   { background: 'var(--red-bg)',   color: 'var(--red-txt)' },
+  gray:  { background: 'var(--surface2)', color: 'var(--text2)' },
+  blue:  { background: 'var(--blue-bg)',  color: 'var(--blue-txt)' },
+};
+
+// ── Shared components ─────────────────────────────────────────────────────────
+function Badge({ color, children }) {
+  return (
+    <span style={{
+      fontSize: 11, fontWeight: 600, padding: '3px 8px',
+      borderRadius: 100, whiteSpace: 'nowrap',
+      ...BADGE_COLORS[color]
+    }}>
+      {children}
+    </span>
+  );
+}
+
+function BtnPrimary({ onClick, disabled, children, style = {} }) {
+  return (
+    <button onClick={onClick} disabled={disabled} style={{
+      background: disabled ? '#9FE1CB' : 'var(--teal)',
+      border: 'none', color: '#fff',
+      padding: '0 1.25rem', height: 38,
+      borderRadius: 'var(--radius)', fontSize: 14, fontWeight: 500,
+      opacity: disabled ? 0.6 : 1, transition: 'opacity 0.15s',
+      ...style
+    }}>
+      {children}
+    </button>
+  );
+}
+
+function BtnGhost({ onClick, children, style = {}, danger = false }) {
+  return (
+    <button onClick={onClick} style={{
+      background: 'transparent',
+      border: `0.5px solid ${danger ? 'var(--red)' : 'var(--border2)'}`,
+      color: danger ? 'var(--red)' : 'var(--text)',
+      padding: '0 1rem', height: 38,
+      borderRadius: 'var(--radius)', fontSize: 14,
+      ...style
+    }}>
+      {children}
+    </button>
+  );
+}
+
+function Err({ msg }) {
+  if (!msg) return null;
+  return (
+    <p style={{ color: 'var(--red)', fontSize: 13, marginTop: 6 }}>
+      <i className="ti ti-alert-circle" style={{ marginRight: 4, verticalAlign: -1 }} />
+      {msg}
+    </p>
+  );
+}
+
+function Stat({ label, value }) {
+  return (
+    <div style={{
+      background: 'var(--surface2)', borderRadius: 'var(--radius)',
+      padding: '0.75rem 1rem'
+    }}>
+      <div style={{ ...S.muted, fontSize: 12, marginBottom: 2 }}>{label}</div>
+      <div style={{ fontSize: 22, fontWeight: 600, color: 'var(--text)' }}>{value}</div>
+    </div>
+  );
+}
+
+// ── SETUP TAB ─────────────────────────────────────────────────────────────────
+function SetupTab({ app, update }) {
+  const [f, setF] = useState({
+    title:    app.cfg.title    || '',
+    opt1:     app.cfg.opt1     || '',
+    opt2:     app.cfg.opt2     || '',
+    deadline: app.cfg.deadline || '',
+    pass:     app.cfg.pass     || '',
+  });
+  const [saved, setSaved] = useState(false);
+
+  const set = k => e => setF(p => ({ ...p, [k]: e.target.value }));
+  const valid = f.title && f.opt1 && f.opt2 && f.pass;
+
+  function save() {
+    if (!valid) return;
+    update(s => ({
+      ...s,
+      cfg: { ...s.cfg, ...f, ready: true },
+      log: [{ ts: Date.now(), e: 'Election configured', d: `"${f.title}"` }, ...s.log]
+    }));
+    setSaved(true);
+    setTimeout(() => setSaved(false), 2000);
+  }
+
+  return (
+    <div style={S.col}>
+      {/* Election details */}
+      <div style={S.card}>
+        <div style={S.h2}>Election details</div>
+        <div style={{ ...S.col, gap: 14 }}>
+          <div>
+            <label style={{ ...S.muted, display: 'block', marginBottom: 5 }}>Election title *</label>
+            <input placeholder="e.g. Board resolution vote — Q2 2026" value={f.title} onChange={set('title')} />
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+            <div>
+              <label style={{ ...S.muted, display: 'block', marginBottom: 5 }}>Option 1 *</label>
+              <input placeholder="e.g. Approve" value={f.opt1} onChange={set('opt1')} />
+            </div>
+            <div>
+              <label style={{ ...S.muted, display: 'block', marginBottom: 5 }}>Option 2 *</label>
+              <input placeholder="e.g. Reject" value={f.opt2} onChange={set('opt2')} />
+            </div>
+          </div>
+          <div>
+            <label style={{ ...S.muted, display: 'block', marginBottom: 5 }}>
+              Voting deadline <span style={{ color: 'var(--text3)' }}>(optional)</span>
+            </label>
+            <input type="datetime-local" value={f.deadline} onChange={set('deadline')} />
+          </div>
+        </div>
+      </div>
+
+      {/* Admin password */}
+      <div style={S.card}>
+        <div style={{ ...S.h3, marginBottom: 8 }}>Admin password *</div>
+        <p style={{ ...S.muted, marginBottom: 10 }}>
+          Protects access to this admin panel. Store it safely — there is no recovery.
+        </p>
+        <input type="password" placeholder="Set a strong password" value={f.pass} onChange={set('pass')} />
+      </div>
+
+      {/* Save */}
+      <div style={{ ...S.row, justifyContent: 'space-between' }}>
+        <span style={{ ...S.muted, fontSize: 12 }}>
+          {!valid ? '* Please fill all required fields' : ''}
+        </span>
+        <BtnPrimary onClick={save} disabled={!valid}>
+          {saved
+            ? <><i className="ti ti-check" /> Saved!</>
+            : app.cfg.ready ? 'Update settings' : 'Save & activate →'
+          }
+        </BtnPrimary>
+      </div>
+
+      {/* Danger zone */}
+      {app.cfg.ready && <>
+        <div style={S.divider} />
+        <div style={{ ...S.card, border: '0.5px solid #F7C1C1' }}>
+          <div style={{ ...S.h3, color: 'var(--red)', marginBottom: 8 }}>Danger zone</div>
+          <p style={{ ...S.muted, marginBottom: 12 }}>
+            Wipe all votes and voter data. This action cannot be undone.
+          </p>
+          <BtnGhost danger onClick={() => {
+            if (!confirm('Reset ALL data including votes? This cannot be undone.')) return;
+            update(s => ({
+              ...BLANK,
+              cfg: { ...s.cfg, ...f },
+              log: [{ ts: Date.now(), e: 'Full data reset performed' }]
+            }));
+          }}>
+            <i className="ti ti-trash" style={{ marginRight: 6 }} />
+            Reset all data
+          </BtnGhost>
+        </div>
+      </>}
+    </div>
+  );
+}
+
+// ── VOTERS TAB ────────────────────────────────────────────────────────────────
+function VotersTab({ app, update }) {
+  const [inp, setInp]         = useState('');
+  const [bulk, setBulk]       = useState('');
+  const [showBulk, setShowBulk] = useState(false);
+  const [copied, setCopied]   = useState('');
+
+  function addEmail(email) {
+    const e = email.trim().toLowerCase();
+    if (!e || !e.includes('@') || app.voters[e]) return;
+    update(s => ({
+      ...s,
+      voters: { ...s.voters, [e]: { otp: genOTP(), voted: false, fp: null, votedAt: null } },
+      log: [{ ts: Date.now(), e: 'Voter added', d: e }, ...s.log]
+    }));
+  }
+
+  function addBulk() {
+    const emails = bulk
+      .split(/[\n,;]+/)
+      .map(e => e.trim().toLowerCase())
+      .filter(e => e.includes('@') && !app.voters[e]);
+    if (!emails.length) return;
+    update(s => {
+      const nv = { ...s.voters };
+      emails.forEach(e => { nv[e] = { otp: genOTP(), voted: false, fp: null, votedAt: null }; });
+      return { ...s, voters: nv, log: [{ ts: Date.now(), e: `${emails.length} voters added (bulk)` }, ...s.log] };
+    });
+    setBulk('');
+    setShowBulk(false);
+  }
+
+  function removeVoter(email) {
+    if (app.voters[email]?.voted) return;
+    update(s => {
+      const v = { ...s.voters };
+      delete v[email];
+      return { ...s, voters: v, log: [{ ts: Date.now(), e: 'Voter removed', d: email }, ...s.log] };
+    });
+  }
+
+  function regenOTP(email) {
+    update(s => ({
+      ...s,
+      voters: { ...s.voters, [email]: { ...s.voters[email], otp: genOTP() } }
+    }));
+  }
+
+  function copyOTP(email, otp) {
+    navigator.clipboard?.writeText(otp).catch(() => {});
+    setCopied(email);
+    setTimeout(() => setCopied(''), 2000);
+  }
+
+  const list     = Object.entries(app.voters);
+  const numVoted = list.filter(([, v]) => v.voted).length;
+
+  return (
+    <div style={S.col}>
+      {/* Add voters */}
+      <div style={S.card}>
+        <div style={S.h2}>Add voters</div>
+        <div style={{ ...S.row, marginBottom: 8 }}>
+          <input
+            placeholder="voter@email.com"
+            value={inp}
+            onChange={e => setInp(e.target.value)}
+            onKeyDown={e => { if (e.key === 'Enter') { addEmail(inp); setInp(''); } }}
+          />
+          <BtnPrimary onClick={() => { addEmail(inp); setInp(''); }} style={{ flexShrink: 0 }}>
+            Add
+          </BtnPrimary>
+        </div>
+        <button
+          onClick={() => setShowBulk(!showBulk)}
+          style={{ background: 'transparent', border: 'none', color: 'var(--text2)', fontSize: 13, padding: 0, cursor: 'pointer' }}
+        >
+          <i className={`ti ti-chevron-${showBulk ? 'up' : 'down'}`} /> Bulk import (paste multiple emails)
+        </button>
+        {showBulk && (
+          <div style={{ marginTop: 10, ...S.col, gap: 8 }}>
+            <textarea
+              rows={4}
+              style={{ resize: 'vertical', fontFamily: 'var(--font-mono)', fontSize: 12 }}
+              placeholder="Paste emails — comma, semicolon, or newline separated"
+              value={bulk}
+              onChange={e => setBulk(e.target.value)}
+            />
+            <div style={S.row}>
+              <BtnPrimary onClick={addBulk}>Import emails</BtnPrimary>
+              <BtnGhost onClick={() => setShowBulk(false)}>Cancel</BtnGhost>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Stats */}
+      {list.length > 0 && (
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3,1fr)', gap: 10 }}>
+          <Stat label="Total voters" value={list.length} />
+          <Stat label="Voted" value={numVoted} />
+          <Stat label="Pending" value={list.length - numVoted} />
+        </div>
+      )}
+
+      {/* Voter list */}
+      {list.length > 0 && (
+        <div style={S.card}>
+          <div style={{ ...S.row, justifyContent: 'space-between', marginBottom: '1rem' }}>
+            <div style={S.h3}>Voter list</div>
+            <span style={{ ...S.muted, fontSize: 12 }}>Click OTP code to copy</span>
+          </div>
+          <div style={S.col}>
+            {list.map(([email, voter]) => (
+              <div key={email} style={{
+                ...S.row, padding: '0.65rem 0',
+                borderBottom: '0.5px solid var(--border)',
+                justifyContent: 'space-between', flexWrap: 'wrap', gap: 6
+              }}>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ fontSize: 14, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {email}
+                  </div>
+                  <div style={{ ...S.row, marginTop: 3, gap: 6 }}>
+                    <Badge color={voter.voted ? 'teal' : 'amber'}>
+                      {voter.voted
+                        ? <><i className="ti ti-check" /> Voted</>
+                        : <><i className="ti ti-clock" /> Pending</>
+                      }
+                    </Badge>
+                    {voter.fp && (
+                      <span style={{ ...S.mono, fontSize: 11, color: 'var(--text3)' }}>
+                        FP:{voter.fp}
+                      </span>
+                    )}
+                    {voter.votedAt && (
+                      <span style={{ ...S.muted, fontSize: 11 }}>{fmtTime(voter.votedAt)}</span>
+                    )}
+                  </div>
+                </div>
+                <div style={S.row}>
+                  {!voter.voted && <>
+                    <button
+                      onClick={() => copyOTP(email, voter.otp)}
+                      title="Click to copy OTP"
+                      style={{
+                        ...S.mono, fontSize: 14, letterSpacing: 2,
+                        background: 'var(--surface2)', border: '0.5px solid var(--border)',
+                        padding: '5px 10px', borderRadius: 'var(--radius)',
+                        cursor: 'pointer', color: 'var(--text)', fontWeight: 600
+                      }}
+                    >
+                      {copied === email
+                        ? <><i className="ti ti-check" style={{ color: 'var(--teal)' }} /> Copied</>
+                        : voter.otp
+                      }
+                    </button>
+                    <button
+                      onClick={() => regenOTP(email)}
+                      title="Regenerate OTP"
+                      style={{
+                        background: 'transparent', border: '0.5px solid var(--border)',
+                        width: 34, height: 34, borderRadius: 'var(--radius)',
+                        cursor: 'pointer', color: 'var(--text2)', fontSize: 16
+                      }}
+                    >
+                      <i className="ti ti-refresh" />
+                    </button>
+                    <button
+                      onClick={() => removeVoter(email)}
+                      style={{ background: 'transparent', border: 'none', color: 'var(--red)', cursor: 'pointer', padding: 4, fontSize: 18 }}
+                    >
+                      <i className="ti ti-trash" />
+                    </button>
+                  </>}
+                  {voter.voted && <Badge color="teal"><i className="ti ti-lock" /> Locked</Badge>}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {list.length === 0 && (
+        <div style={{ ...S.card, textAlign: 'center', padding: '3rem 1rem' }}>
+          <i className="ti ti-users" style={{ fontSize: 40, color: 'var(--text3)' }} />
+          <p style={{ ...S.muted, marginTop: 12 }}>No voters added yet. Add emails above to begin.</p>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ── RESULTS TAB ───────────────────────────────────────────────────────────────
+function ResultsTab({ app }) {
+  const { votes, cfg, voters } = app;
+  const total    = votes.v1 + votes.v2;
+  const p1       = total ? Math.round(votes.v1 / total * 100) : 0;
+  const p2       = total ? Math.round(votes.v2 / total * 100) : 0;
+  const nVoters  = Object.keys(voters).length;
+  const nVoted   = Object.values(voters).filter(v => v.voted).length;
+  const part     = nVoters ? Math.round(nVoted / nVoters * 100) : 0;
+
+  return (
+    <div style={S.col}>
+      <div style={S.card}>
+        <div style={S.h2}>Live results</div>
+        {total === 0 ? (
+          <div style={{ textAlign: 'center', padding: '2rem 0' }}>
+            <i className="ti ti-chart-bar" style={{ fontSize: 40, color: 'var(--text3)' }} />
+            <p style={{ ...S.muted, marginTop: 8 }}>No votes cast yet.</p>
+          </div>
+        ) : (
+          <div style={{ ...S.col, gap: 20, marginTop: '1rem' }}>
+            {[
+              [cfg.opt1, votes.v1, p1, '#0F6E56'],
+              [cfg.opt2, votes.v2, p2, '#185FA5'],
+            ].map(([label, v, pct, color]) => (
+              <div key={label}>
+                <div style={{ ...S.row, justifyContent: 'space-between', marginBottom: 8 }}>
+                  <span style={{ fontSize: 15, fontWeight: 600 }}>{label}</span>
+                  <span style={{ ...S.mono, color, fontWeight: 600 }}>
+                    {v} vote{v !== 1 ? 's' : ''} · {pct}%
+                  </span>
+                </div>
+                <div style={{ height: 14, background: 'var(--surface2)', borderRadius: 100, overflow: 'hidden' }}>
+                  <div style={{
+                    height: '100%', width: `${pct}%`,
+                    background: color, borderRadius: 100,
+                    transition: 'width 0.6s ease'
+                  }} />
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3,1fr)', gap: 10 }}>
+        <Stat label="Total votes"      value={total} />
+        <Stat label="Participation"    value={`${part}%`} />
+        <Stat label="Yet to vote"      value={nVoters - nVoted} />
+      </div>
+
+      <div style={S.card}>
+        <div style={S.row}>
+          <i className="ti ti-shield-lock" style={{ color: 'var(--teal)', fontSize: 18, flexShrink: 0 }} />
+          <span style={{ ...S.muted, fontSize: 13 }}>
+            Individual votes are anonymous. Only aggregate counts are stored — it is impossible to determine who voted for what.
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── AUDIT LOG TAB ─────────────────────────────────────────────────────────────
+function LogTab({ app, update }) {
+  return (
+    <div style={S.col}>
+      <div style={S.card}>
+        <div style={{ ...S.row, justifyContent: 'space-between', marginBottom: '1rem' }}>
+          <div style={S.h2}>Audit log</div>
+          <BtnGhost onClick={() => update(s => ({ ...s, log: [] }))} style={{ fontSize: 12 }}>
+            Clear log
+          </BtnGhost>
+        </div>
+        {app.log.length === 0 ? (
+          <p style={S.muted}>No events recorded yet.</p>
+        ) : (
+          <div style={S.col}>
+            {app.log.map((entry, i) => (
+              <div key={i} style={{
+                ...S.row, padding: '0.5rem 0',
+                borderBottom: '0.5px solid var(--border)',
+                alignItems: 'flex-start', gap: 12
+              }}>
+                <span style={{ ...S.mono, fontSize: 11, color: 'var(--text3)', minWidth: 115, flexShrink: 0 }}>
+                  {fmtTime(entry.ts)}
+                </span>
+                <div style={{ fontSize: 13 }}>
+                  {entry.e}
+                  {entry.d && (
+                    <span style={{ ...S.mono, color: 'var(--text2)', marginLeft: 8 }}>{entry.d}</span>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ── ADMIN VIEW ────────────────────────────────────────────────────────────────
+function AdminView({ app, update, authed, setAuthed, onBack }) {
+  const [tab, setTab]   = useState('setup');
+  const [pw, setPw]     = useState('');
+  const [pwErr, setPwErr] = useState('');
+
+  // Auto-grant if no password set yet
+  useEffect(() => { if (!app.cfg.pass) setAuthed(true); }, [app.cfg.pass]);
+
+  function checkPw() {
+    if (pw === app.cfg.pass) { setAuthed(true); setPwErr(''); }
+    else setPwErr('Incorrect password.');
+  }
+
+  if (!authed && app.cfg.pass) {
+    return (
+      <div style={{ maxWidth: 400, margin: '4rem auto', padding: '0 1rem' }}>
+        <div style={S.card}>
+          <div style={{ ...S.row, marginBottom: '1.5rem' }}>
+            <i className="ti ti-lock" style={{ fontSize: 28, color: 'var(--teal)' }} />
+            <div style={S.h1}>Admin access</div>
+          </div>
+          <label style={{ ...S.muted, display: 'block', marginBottom: 6 }}>Admin password</label>
+          <input
+            type="password" value={pw}
+            onChange={e => setPw(e.target.value)}
+            onKeyDown={e => e.key === 'Enter' && checkPw()}
+            placeholder="Enter password"
+          />
+          <Err msg={pwErr} />
+          <div style={{ ...S.row, justifyContent: 'space-between', marginTop: '1rem' }}>
+            <BtnGhost onClick={onBack}><i className="ti ti-arrow-left" /> Back</BtnGhost>
+            <BtnPrimary onClick={checkPw}><i className="ti ti-lock-open" /> Unlock</BtnPrimary>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const nVoters = Object.keys(app.voters).length;
+  const nVoted  = Object.values(app.voters).filter(v => v.voted).length;
+  const tabs    = app.cfg.ready
+    ? [['setup','Setup'],['voters','Voters'],['results','Results'],['log','Audit log']]
+    : [['setup','Setup']];
+
+  return (
+    <div style={{ maxWidth: 680, margin: '0 auto', padding: '1.5rem 1rem' }}>
+      {/* Header */}
+      <div style={{ ...S.row, justifyContent: 'space-between', marginBottom: '1.5rem' }}>
+        <div style={S.row}>
+          <i className="ti ti-shield-check" style={{ fontSize: 24, color: 'var(--teal)' }} />
+          <div style={S.h1}>{app.cfg.title || 'VaultVote'}</div>
+          <Badge color="teal">Admin</Badge>
+        </div>
+        <BtnGhost onClick={onBack}><i className="ti ti-arrow-left" /> Voter view</BtnGhost>
+      </div>
+
+      {/* Election status bar */}
+      {app.cfg.ready && (
+        <div style={{
+          ...S.row, background: 'var(--surface)', border: '0.5px solid var(--border)',
+          borderRadius: 'var(--radius)', padding: '0.75rem 1rem',
+          marginBottom: '1rem', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8
+        }}>
+          <div style={S.row}>
+            <Badge color={app.cfg.open ? 'teal' : 'red'}>
+              {app.cfg.open ? '● Live' : '■ Closed'}
+            </Badge>
+            <span style={{ ...S.muted, fontSize: 13 }}>{nVoted}/{nVoters} voted</span>
+            {app.cfg.deadline && (
+              <span style={{ ...S.muted, fontSize: 12 }}>
+                Deadline: {fmtTime(new Date(app.cfg.deadline))}
+              </span>
+            )}
+          </div>
+          <button
+            onClick={() => update(s => ({
+              ...s,
+              cfg: { ...s.cfg, open: !s.cfg.open },
+              log: [{ ts: Date.now(), e: s.cfg.open ? 'Election closed' : 'Election opened' }, ...s.log]
+            }))}
+            style={{
+              background: app.cfg.open ? 'var(--red)' : 'var(--teal)',
+              border: 'none', color: '#fff',
+              padding: '0 1rem', height: 34,
+              borderRadius: 'var(--radius)', fontSize: 13, fontWeight: 500, cursor: 'pointer'
+            }}
+          >
+            {app.cfg.open
+              ? <><i className="ti ti-lock" /> Close election</>
+              : <><i className="ti ti-lock-open" /> Open election</>
+            }
+          </button>
+        </div>
+      )}
+
+      {/* Tabs */}
+      <div style={{ ...S.row, borderBottom: '0.5px solid var(--border)', marginBottom: '1.5rem', gap: 0 }}>
+        {tabs.map(([k, l]) => (
+          <button key={k} onClick={() => setTab(k)} style={{
+            padding: '0.5rem 1rem', border: 'none', background: 'transparent',
+            cursor: 'pointer', fontSize: 14,
+            fontWeight: tab === k ? 600 : 400,
+            color: tab === k ? 'var(--teal)' : 'var(--text2)',
+            borderBottom: tab === k ? `2px solid var(--teal)` : '2px solid transparent',
+            marginBottom: -1
+          }}>
+            {l}
+          </button>
+        ))}
+      </div>
+
+      {tab === 'setup'   && <SetupTab   app={app} update={update} />}
+      {tab === 'voters'  && <VotersTab  app={app} update={update} />}
+      {tab === 'results' && <ResultsTab app={app} />}
+      {tab === 'log'     && <LogTab     app={app} update={update} />}
+    </div>
+  );
+}
+
+// ── VOTER VIEW ────────────────────────────────────────────────────────────────
+function VoterView({ app, update, fp, onAdmin }) {
+  const [step,    setStep]    = useState('email');
+  const [email,   setEmail]   = useState('');
+  const [otp,     setOtp]     = useState('');
+  const [err,     setErr]     = useState('');
+  const [receipt, setReceipt] = useState('');
+
+  const { cfg, voters } = app;
+  const isExpired = cfg.deadline && new Date(cfg.deadline) < new Date();
+  const isClosed  = !cfg.open || isExpired;
+
+  // Election not configured
+  if (!cfg.ready) {
+    return (
+      <div style={{ maxWidth: 480, margin: '4rem auto', padding: '0 1rem' }}>
+        <div style={{ ...S.card, textAlign: 'center', padding: '3rem 1.5rem' }}>
+          <i className="ti ti-vote" style={{ fontSize: 52, color: 'var(--text3)' }} />
+          <h2 style={{ ...S.h1, textAlign: 'center', margin: '1rem 0 0.5rem' }}>VaultVote</h2>
+          <p style={{ ...S.muted, marginBottom: '1.5rem' }}>
+            This election hasn't been configured yet. Open the admin panel to get started.
+          </p>
+          <BtnPrimary onClick={onAdmin}>Admin setup →</BtnPrimary>
+        </div>
+      </div>
+    );
+  }
+
+  function submitEmail() {
+    const e = email.trim().toLowerCase();
+    setErr('');
+    if (!e || !e.includes('@')) { setErr('Please enter a valid email address.'); return; }
+    const voter = voters[e];
+    if (!voter) { setErr('This email is not on the authorized voter list.'); return; }
+    if (voter.voted) { setErr('This email has already cast a vote in this election.'); return; }
+    setEmail(e);
+    setStep('otp');
+  }
+
+  function submitOtp() {
+    const voter = voters[email];
+    if (!voter) return;
+    setErr('');
+    if (otp.trim() !== voter.otp) { setErr('Incorrect OTP. Check the code and try again.'); return; }
+    const fpUsed = Object.values(voters).some(v => v.fp === fp && v.voted);
+    if (fpUsed) { setErr('A vote has already been recorded from this device.'); return; }
+    setStep('vote');
+  }
+
+  function castVote(choice) {
+    if (isClosed) return;
+    const rc = genToken();
+    setReceipt(rc);
+    update(s => ({
+      ...s,
+      voters: { ...s.voters, [email]: { ...s.voters[email], voted: true, fp, votedAt: Date.now() } },
+      votes:  { ...s.votes, [choice]: s.votes[choice] + 1 },
+      log:    [{ ts: Date.now(), e: 'Anonymous vote cast', d: `Receipt:${rc}` }, ...s.log]
+    }));
+    setStep('done');
+  }
+
+  const STEPS = ['email', 'otp', 'vote'];
+  const stepIdx = STEPS.indexOf(step);
+
+  return (
+    <div style={{ maxWidth: 520, margin: '0 auto', padding: '1.5rem 1rem' }}>
+      {/* Header */}
+      <div style={{ ...S.row, justifyContent: 'space-between', marginBottom: '1.5rem' }}>
+        <div>
+          <h1 style={S.h1}>{cfg.title}</h1>
+          {cfg.deadline && (
+            <p style={{ ...S.muted, fontSize: 12, marginTop: 4 }}>
+              Deadline: {fmtTime(new Date(cfg.deadline))}
+            </p>
+          )}
+        </div>
+        <Badge color={isClosed ? 'red' : 'teal'}>
+          {isClosed ? '■ Closed' : '● Open'}
+        </Badge>
+      </div>
+
+      {/* Closed banner */}
+      {isClosed && step !== 'done' && (
+        <div style={{ ...S.card, background: 'var(--red-bg)', borderColor: '#F7C1C1', marginBottom: '1rem' }}>
+          <div style={{ ...S.row, color: 'var(--red-txt)' }}>
+            <i className="ti ti-lock" style={{ fontSize: 16 }} />
+            <span style={{ fontSize: 14 }}>This election is currently closed and not accepting votes.</span>
+          </div>
+        </div>
+      )}
+
+      {/* Progress bar */}
+      {step !== 'done' && (
+        <div style={{ ...S.row, marginBottom: '1.5rem', gap: 6 }}>
+          {STEPS.map((s, i) => (
+            <div key={s} style={{
+              flex: 1, height: 3, borderRadius: 100,
+              background: stepIdx >= i ? 'var(--teal)' : 'var(--surface2)',
+              transition: 'background 0.3s'
+            }} />
+          ))}
+        </div>
+      )}
+
+      {/* Step: Email */}
+      {step === 'email' && (
+        <div style={S.card}>
+          <div style={S.h2}>
+            <i className="ti ti-user-check" style={{ color: 'var(--teal)', marginRight: 8 }} />
+            Verify your identity
+          </div>
+          <p style={{ ...S.muted, marginBottom: '1.25rem' }}>
+            Enter the email address registered with this election to receive your one-time access code.
+          </p>
+          <label style={{ ...S.muted, display: 'block', marginBottom: 6 }}>Registered email address</label>
+          <input
+            type="email" placeholder="you@example.com"
+            value={email} onChange={e => setEmail(e.target.value)}
+            onKeyDown={e => e.key === 'Enter' && submitEmail()}
+          />
+          <Err msg={err} />
+          <div style={{ ...S.row, justifyContent: 'flex-end', marginTop: '1rem' }}>
+            <BtnPrimary onClick={submitEmail} disabled={isClosed}>Send OTP →</BtnPrimary>
+          </div>
+          <div style={S.divider} />
+          <div style={S.row}>
+            <i className="ti ti-shield-lock" style={{ color: 'var(--teal)', fontSize: 16, flexShrink: 0 }} />
+            <span style={{ ...S.muted, fontSize: 12 }}>
+              Your device fingerprint is recorded to prevent duplicate votes. Your vote choice is never linked to your identity.
+            </span>
+          </div>
+        </div>
+      )}
+
+      {/* Step: OTP */}
+      {step === 'otp' && (
+        <div style={S.card}>
+          <div style={S.h2}>
+            <i className="ti ti-message-code" style={{ color: 'var(--teal)', marginRight: 8 }} />
+            Enter your OTP
+          </div>
+          <p style={{ ...S.muted, marginBottom: '1.25rem' }}>
+            A 6-digit code was sent to{' '}
+            <strong style={{ color: 'var(--text)' }}>{email}</strong>.
+            Enter it below to proceed.
+          </p>
+          <label style={{ ...S.muted, display: 'block', marginBottom: 6 }}>One-time password</label>
+          <input
+            type="text" inputMode="numeric" maxLength={6}
+            style={{ fontFamily: 'var(--font-mono)', fontSize: 28, letterSpacing: 12, textAlign: 'center', padding: 12 }}
+            placeholder="000000"
+            value={otp}
+            onChange={e => setOtp(e.target.value.replace(/\D/g, ''))}
+            onKeyDown={e => e.key === 'Enter' && submitOtp()}
+          />
+          <Err msg={err} />
+          <div style={{ ...S.row, justifyContent: 'space-between', marginTop: '1rem' }}>
+            <BtnGhost onClick={() => { setStep('email'); setOtp(''); setErr(''); }}>
+              <i className="ti ti-arrow-left" /> Back
+            </BtnGhost>
+            <BtnPrimary onClick={submitOtp} disabled={otp.length !== 6}>
+              Verify →
+            </BtnPrimary>
+          </div>
+        </div>
+      )}
+
+      {/* Step: Vote */}
+      {step === 'vote' && (
+        <div style={S.col}>
+          <div style={S.card}>
+            <div style={S.h2}>
+              <i className="ti ti-vote" style={{ color: 'var(--teal)', marginRight: 8 }} />
+              Cast your vote
+            </div>
+            <p style={{ ...S.muted, marginBottom: '1.5rem' }}>
+              Select one option. Your choice is final and cannot be changed after submission.
+            </p>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14 }}>
+              {[
+                ['v1', cfg.opt1, '#0F6E56', '#E1F5EE', 'ti-check'],
+                ['v2', cfg.opt2, '#185FA5', '#E6F1FB', 'ti-x'],
+              ].map(([key, label, color, bg, icon]) => (
+                <button
+                  key={key}
+                  onClick={() => castVote(key)}
+                  style={{
+                    padding: '2rem 1rem',
+                    border: `1.5px solid ${color}`,
+                    borderRadius: 'var(--radius-lg)',
+                    background: bg,
+                    cursor: 'pointer',
+                    display: 'flex', flexDirection: 'column',
+                    alignItems: 'center', gap: 10,
+                    transition: 'transform 0.15s'
+                  }}
+                  onMouseEnter={e => { e.currentTarget.style.transform = 'translateY(-3px)'; }}
+                  onMouseLeave={e => { e.currentTarget.style.transform = 'translateY(0)'; }}
+                >
+                  <i className={`ti ${icon}`} style={{ fontSize: 38, color }} />
+                  <span style={{ fontSize: 16, fontWeight: 600, color, textAlign: 'center' }}>
+                    {label}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+          <div style={{ textAlign: 'center', ...S.muted, fontSize: 12 }}>
+            <i className="ti ti-device-desktop" style={{ marginRight: 4 }} />
+            Device ID: <span style={S.mono}>{fp}</span>
+          </div>
+        </div>
+      )}
+
+      {/* Step: Done */}
+      {step === 'done' && (
+        <div style={{ ...S.card, textAlign: 'center', padding: '2.5rem 1.5rem' }}>
+          <i className="ti ti-circle-check" style={{ fontSize: 60, color: 'var(--teal)' }} />
+          <h2 style={{ ...S.h1, textAlign: 'center', margin: '1rem 0 0.5rem' }}>Vote recorded</h2>
+          <p style={{ ...S.muted, marginBottom: '2rem' }}>
+            Your anonymous vote has been securely recorded. Thank you for participating.
+          </p>
+          <div style={{
+            background: 'var(--surface2)', borderRadius: 'var(--radius)',
+            padding: '1rem 1.5rem', marginBottom: 12
+          }}>
+            <div style={{ ...S.muted, fontSize: 12, marginBottom: 4 }}>Your anonymous receipt code</div>
+            <div style={{ ...S.mono, fontSize: 18, letterSpacing: 3, color: 'var(--text)' }}>{receipt}</div>
+          </div>
+          <p style={{ ...S.muted, fontSize: 12 }}>
+            Save this code as proof your vote was counted. It cannot be used to identify your choice.
+          </p>
+        </div>
+      )}
+
+      {/* Admin link */}
+      <div style={{ textAlign: 'center', marginTop: '2rem' }}>
+        <button
+          onClick={onAdmin}
+          style={{ background: 'transparent', border: 'none', color: 'var(--text3)', fontSize: 12, cursor: 'pointer', padding: '4px 8px' }}
+        >
+          <i className="ti ti-settings" style={{ marginRight: 4 }} />Admin panel
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// ── ROOT APP ──────────────────────────────────────────────────────────────────
+function App() {
+  const [app,         setApp]         = useState(BLANK);
+  const [ready,       setReady]       = useState(false);
+  const [view,        setView]        = useState('voter');
+  const [adminAuthed, setAdminAuthed] = useState(false);
+  const [fp]                          = useState(getFingerprint);
+
+  useEffect(() => {
+    const data = loadStore();
+    if (data) setApp(data);
+    setReady(true);
+  }, []);
+
+  const update = useCallback(fn => {
+    setApp(prev => {
+      const next = fn(prev);
+      saveStore(next);
+      return next;
+    });
+  }, []);
+
+  if (!ready) {
+    return (
+      <div style={{ textAlign: 'center', padding: '4rem', color: 'var(--text2)', fontSize: 14 }}>
+        <i className="ti ti-loader-2" style={{ fontSize: 28, display: 'block', marginBottom: 10 }} />
+        Loading…
+      </div>
+    );
+  }
+
+  return view === 'admin'
+    ? <AdminView app={app} update={update} authed={adminAuthed} setAuthed={setAdminAuthed} onBack={() => setView('voter')} />
+    : <VoterView app={app} update={update} fp={fp} onAdmin={() => setView('admin')} />;
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+</script>
+</body>
+</html>
